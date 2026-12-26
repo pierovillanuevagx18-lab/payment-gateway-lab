@@ -67,8 +67,17 @@ class EventOut(BaseModel):
     created_at: datetime
 
 
+class EntryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    account: str
+    amount_cents: int
+    currency: str
+
+
 class PaymentDetail(PaymentOut):
     events: list[EventOut]
+    entries: list[EntryOut]
 
 
 class WebhookIn(BaseModel):
@@ -123,6 +132,12 @@ def get_payment(payment_id: str, service: Service):
 @app.post("/reconciliation")
 def reconcile(service: Service) -> dict[str, int]:
     return service.reconcile()
+
+
+@app.get("/ledger", response_model=list[EntryOut])
+def ledger(service: Service):
+    """Balance per account. For each currency, the total is always zero."""
+    return service.balances()
 
 
 async def raw_body(request: Request) -> bytes:
