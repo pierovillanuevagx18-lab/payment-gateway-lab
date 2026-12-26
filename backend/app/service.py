@@ -1,15 +1,16 @@
 import hashlib
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .models import FINAL, Payment, PaymentEvent, Status, now
+from .models import FINAL, Account, LedgerEntry, Payment, PaymentEvent, Status, now
 from .provider import (
     Charge,
     ProviderTimeout,
@@ -32,6 +33,12 @@ def fingerprint(**fields) -> str:
 
 
 class PaymentService:
+    """Every database change happens inside `transaction()`: all of it or none of it.
+
+    No transaction stays open while we call the provider or wait to retry. That would
+    hold locks and a connection for as long as someone else's API takes to answer.
+    """
+
     def __init__(
         self,
         session: Session,
@@ -41,6 +48,15 @@ class PaymentService:
         self.session = session
         self.provider = provider
         self.sleep = sleep
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        try:
+            yield
+            self.session.commit()
+        except BaseException:
+            self.session.rollback()
+            raise
 
     def create(
         self,
@@ -64,13 +80,12 @@ class PaymentService:
             currency=currency,
             description=description,
         )
-        self.session.add(payment)
         try:
-            # Persist the intent BEFORE calling the provider. If the process dies
-            # mid-call, reconciliation still has a row to investigate.
-            self.session.commit()
+            # Transaction 1: persist the intent BEFORE calling the provider. If the
+            # process dies mid-call, reconciliation still has a row to investigate.
+            with self.transaction():
+                self.session.add(payment)
         except IntegrityError:
-            self.session.rollback()
             existing = self.session.scalar(
                 select(Payment).where(Payment.idempotency_key == key)
             )
@@ -94,24 +109,23 @@ class PaymentService:
                     scenario,
                     attempt,
                 )
-            except ProviderUnavailable as error:
-                self._log(payment, "attempt", f"Attempt {attempt}: {error}")
-            except ProviderTimeout as error:
-                may_have_charged = True
-                self._log(payment, "attempt", f"Attempt {attempt}: {error}")
+            except (ProviderUnavailable, ProviderTimeout) as error:
+                may_have_charged |= isinstance(error, ProviderTimeout)
+                with self.transaction():
+                    self._log(payment, "attempt", f"Attempt {attempt}: {error}")
             else:
-                self._log(payment, "attempt", f"Attempt {attempt}: provider answered")
+                with self.transaction():
+                    self._log(
+                        payment, "attempt", f"Attempt {attempt}: provider answered"
+                    )
                 self.apply(payment, charge, "charge")
                 return
-            self.session.commit()
             if attempt < settings.max_attempts:
                 self.sleep(settings.backoff_seconds * 2 ** (attempt - 1))
 
         # A timeout is not a failure. Reporting it as one invites a second payment.
-        if may_have_charged:
-            self._transition(payment, Status.UNKNOWN, None, "charge")
-        else:
-            self._transition(payment, Status.FAILED, None, "charge")
+        status = Status.UNKNOWN if may_have_charged else Status.FAILED
+        self._transition(payment, status, None, "charge")
 
     def apply(self, payment: Payment, charge: Charge, source: str) -> bool:
         """Applies the provider's outcome. Safe to call more than once."""
@@ -119,8 +133,8 @@ class PaymentService:
             payment.amount_cents,
             payment.currency,
         ):
-            self._log(payment, "mismatch", f"{source}: provider amount differs")
-            self.session.commit()
+            with self.transaction():
+                self._log(payment, "mismatch", f"{source}: provider amount differs")
             raise AmountMismatch
         status = Status.APPROVED if charge.approved else Status.DECLINED
         return self._transition(payment, status, charge.reference, source)
@@ -130,22 +144,56 @@ class PaymentService:
     ) -> bool:
         """Moves a payment only if it is not final yet.
 
+        Status, audit event and ledger entries commit together. If any of them fails,
+        none is saved and the payment can be settled again later.
+
         The check lives in the UPDATE, so a webhook and a reconciliation running at the
-        same time cannot both win.
+        same time cannot both win: the row lock makes the second one wait, and then it
+        finds a final status.
         """
-        self.session.flush()
-        result = self.session.execute(
-            update(Payment)
-            .where(Payment.id == payment.id, Payment.status.not_in(FINAL))
-            .values(status=status, provider_ref=reference, updated_at=now())
-            .execution_options(synchronize_session=False)
-        )
-        changed = result.rowcount == 1
-        if changed:
-            self._log(payment, "status", f"{source}: {status}")
-        self.session.commit()
+        with self.transaction():
+            result = self.session.execute(
+                update(Payment)
+                .where(Payment.id == payment.id, Payment.status.not_in(FINAL))
+                .values(status=status, provider_ref=reference, updated_at=now())
+                .execution_options(synchronize_session=False)
+            )
+            changed = result.rowcount == 1
+            if changed:
+                self._log(payment, "status", f"{source}: {status}")
+                if status is Status.APPROVED:
+                    self._post_to_ledger(payment)
         self.session.refresh(payment)
         return changed
+
+    def _post_to_ledger(self, payment: Payment) -> None:
+        for account, sign in (
+            (Account.PROVIDER_RECEIVABLE, 1),
+            (Account.MERCHANT_PAYABLE, -1),
+        ):
+            self.session.add(
+                LedgerEntry(
+                    payment_id=payment.id,
+                    account=account,
+                    amount_cents=sign * payment.amount_cents,
+                    currency=payment.currency,
+                )
+            )
+
+    def balances(self) -> list[dict]:
+        rows = self.session.execute(
+            select(
+                LedgerEntry.account,
+                LedgerEntry.currency,
+                func.sum(LedgerEntry.amount_cents),
+            )
+            .group_by(LedgerEntry.account, LedgerEntry.currency)
+            .order_by(LedgerEntry.currency, LedgerEntry.account)
+        )
+        return [
+            {"account": account, "currency": currency, "amount_cents": int(total)}
+            for account, currency, total in rows
+        ]
 
     def reconcile(
         self, stale_after: timedelta = timedelta(minutes=1)

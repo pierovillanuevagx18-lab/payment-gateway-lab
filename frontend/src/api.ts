@@ -14,6 +14,7 @@ export interface Payment {
 
 export interface PaymentDetail extends Payment {
   events: { kind: string; detail: string; created_at: string }[];
+  entries: { account: string; amount_cents: number; currency: string }[];
 }
 
 export interface PaymentInput {

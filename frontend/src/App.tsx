@@ -169,6 +169,21 @@ export function App() {
                   </li>
                 ))}
               </ol>
+              <h3>Ledger entries</h3>
+              {selected.entries.length === 0 ? (
+                <p className="muted">None. Only confirmed money is recorded.</p>
+              ) : (
+                <ul className="entries">
+                  {selected.entries.map((entry) => (
+                    <li key={entry.account}>
+                      <code>{entry.account}</code>
+                      <span className="number">
+                        {formatMoney(entry.amount_cents, entry.currency)}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </>
           ) : (
             <p className="muted">Create a payment or pick one from the list.</p>

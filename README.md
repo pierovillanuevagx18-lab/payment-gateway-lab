@@ -25,7 +25,29 @@ A payment request times out. Was the customer charged? If you report a failure, 
 | The process dies in the middle of a charge | The payment is saved before calling the provider, so reconciliation finds it | `service.py`, `create` |
 | A forged or replayed webhook | HMAC-SHA256 over timestamp and body, with a 5 minute window | `webhooks.py` |
 | A webhook and a reconciliation run together | The status changes in a conditional `UPDATE`, so only one wins | `service.py`, `_transition` |
+| A crash halfway through settling | Status, event and ledger entries commit together or not at all | `service.py`, `_transition` |
 | The provider reports another amount | The payment is flagged and not settled | `service.py`, `apply` |
+
+## Transactions
+
+Settling a payment changes three things: its status, its audit trail and two ledger entries. They commit in **one database transaction**, so a crash can never leave an approved payment without its accounting, or the other way around.
+
+```python
+with self.transaction():
+    # 1. Conditional UPDATE: only one caller can move the payment
+    # 2. Audit event
+    # 3. Two ledger entries that add up to zero
+```
+
+Three rules shape the code:
+
+1. **The intent is its own transaction,** committed before calling the provider.
+2. **No transaction stays open during the provider call.** It would hold a connection and row locks for as long as someone else's API takes to answer.
+3. **The provider cannot join our transaction.** No rollback of ours undoes a charge of theirs, which is why reconciliation exists.
+
+[`test_transactions.py`](backend/tests/test_transactions.py) crashes the process after the entries are written and before the commit, checks that nothing was saved, and then settles the same payment correctly.
+
+## Payment states
 
 ```mermaid
 stateDiagram-v2
@@ -92,4 +114,4 @@ I built this project with Claude as a coding agent. The code, tests and document
 
 ## Resumen en español
 
-API de pagos con un proveedor simulado que falla a propósito. Evita cobros duplicados con claves de idempotencia, reintenta con espera creciente, valida webhooks firmados y concilia los pagos cuya respuesta se perdió. Incluye un panel en React, pruebas automáticas y Docker.
+API de pagos con un proveedor simulado que falla a propósito. Evita cobros duplicados con claves de idempotencia, reintenta con espera creciente, valida webhooks firmados y concilia los pagos cuya respuesta se perdió. El estado, el historial y los asientos contables se guardan en una sola transacción. Incluye un panel en React, pruebas automáticas y Docker.

@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from sqlalchemy import DateTime, ForeignKey, String
+from sqlalchemy import DateTime, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .db import Base
@@ -46,6 +46,9 @@ class Payment(Base):
     events: Mapped[list["PaymentEvent"]] = relationship(
         order_by="PaymentEvent.id", cascade="all, delete-orphan"
     )
+    entries: Mapped[list["LedgerEntry"]] = relationship(
+        order_by="LedgerEntry.id", cascade="all, delete-orphan"
+    )
 
 
 class PaymentEvent(Base):
@@ -58,6 +61,26 @@ class PaymentEvent(Base):
     kind: Mapped[str] = mapped_column(String(20))
     detail: Mapped[str] = mapped_column(String(200))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class Account(StrEnum):
+    # What the provider owes us, and what we owe the merchant.
+    PROVIDER_RECEIVABLE = "provider_receivable"
+    MERCHANT_PAYABLE = "merchant_payable"
+
+
+class LedgerEntry(Base):
+    """Double-entry bookkeeping: the entries of a payment always add up to zero."""
+
+    __tablename__ = "ledger_entries"
+    # A second posting for the same payment is impossible, even with a bug above.
+    __table_args__ = (UniqueConstraint("payment_id", "account"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    payment_id: Mapped[str] = mapped_column(ForeignKey("payments.id"))
+    account: Mapped[str] = mapped_column(String(24), index=True)
+    amount_cents: Mapped[int]
+    currency: Mapped[str] = mapped_column(String(3))
 
 
 class ProviderCharge(Base):

@@ -34,6 +34,10 @@ button:disabled { opacity: 0.5; cursor: default; }
 .message { margin: 0; min-height: 3em; }
 .muted { color: var(--muted); }
 .amount { margin: 0 0 8px; font-size: 1.5rem; font-weight: 700; }
+h3 { margin: 20px 0 8px; font-size: 1rem; }
+.entries { margin: 0; padding: 0; list-style: none; }
+.entries li { grid-template-columns: 1fr auto; }
+.entries .number { padding-right: 0; }
 ol { margin: 16px 0 0; padding: 0; list-style: none; }
 li { display: grid; grid-template-columns: 7rem 1fr; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); }
 time { color: var(--muted); font-variant-numeric: tabular-nums; }
