@@ -1,0 +1,25 @@
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: pay
+      POSTGRES_PASSWORD: pay # Local demo only
+      POSTGRES_DB: pay
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pay"]
+      interval: 2s
+      retries: 15
+
+  api:
+    build: ./backend
+    environment:
+      PAY_DATABASE_URL: postgresql+psycopg://pay:pay@db:5432/pay
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  panel:
+    build: ./frontend
+    ports: ["127.0.0.1:5173:80"]
+    depends_on: [api]
